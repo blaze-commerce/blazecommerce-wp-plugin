@@ -29,8 +29,17 @@ jobs:
   debug-conditional-logic:
     runs-on: ubuntu-latest
     timeout-minutes: 2
-    # Always run this debug job to capture conditional evaluation details
-    if: github.event_name == 'issue_comment' || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_run'
+    # SECURITY: issue_comment runs fire for any commenter on this public repo and
+    # receive secrets. Only start for a PR comment from the automation bot's App
+    # account. '[bot]' logins cannot be registered by users, so this exact match
+    # cannot be spoofed (a substring match could: see the 2026-12-21 pentest).
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'workflow_run' ||
+      (github.event_name == 'issue_comment' &&
+       github.event.issue.pull_request &&
+       github.event.comment.user.login == 'blazecommerce-automation-bot[bot]' &&
+       github.event.comment.user.type == 'Bot')
     steps:
       - name: Debug Conditional Logic Evaluation
         env:
@@ -111,9 +120,7 @@ jobs:
 
             echo "✅ ENHANCED CONDITIONAL EVALUATION:"
             # Enhanced bot detection logic using environment variables
-            if [[ "${COMMENT_USER}" == "blazecommerce-automation-bot[bot]" ]] || \
-               [[ "${COMMENT_USER}" == *"blazecommerce-automation-bot"* ]] || \
-               [[ "${COMMENT_USER_TYPE}" == "Bot" && "${COMMENT_USER}" == *"blazecommerce"* ]]; then
+            if [[ "${COMMENT_USER}" == "blazecommerce-automation-bot[bot]" && "${COMMENT_USER_TYPE}" == "Bot" ]]; then
               echo "  ✅ Bot user detection: PASSED"
             else
               echo "  ❌ Bot user detection: FAILED"
@@ -139,7 +146,14 @@ jobs:
     # CRITICAL FIX: Handle multiple trigger types for proper workflow sequencing
     # ISSUE: Race condition between Claude Review and Approval Gate workflows
     # SOLUTION: Support both workflow_run (after Claude completes) and issue_comment (direct trigger)
-    if: github.event_name == 'issue_comment' || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_run'
+    # SECURITY: same exact-identity gate as the debug job above.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'workflow_run' ||
+      (github.event_name == 'issue_comment' &&
+       github.event.issue.pull_request &&
+       github.event.comment.user.login == 'blazecommerce-automation-bot[bot]' &&
+       github.event.comment.user.type == 'Bot')
     permissions:
       # Required permissions for GitHub App authentication and PR approval
       contents: read           # Read repository content
@@ -198,10 +212,8 @@ jobs:
 
 
 
-            # Check if user is Claude automation bot
-            if [ "${COMMENT_USER}" = "blazecommerce-automation-bot[bot]" ] || \
-               echo "${COMMENT_USER}" | grep -q "blazecommerce-automation-bot" || \
-               ([ "${COMMENT_USER_TYPE}" = "Bot" ] && echo "${COMMENT_USER}" | grep -q "blazecommerce"); then
+            # Check if user is Claude automation bot (exact App account only)
+            if [ "${COMMENT_USER}" = "blazecommerce-automation-bot[bot]" ] && [ "${COMMENT_USER_TYPE}" = "Bot" ]; then
               echo "✅ Comment from valid Claude automation bot: ${COMMENT_USER}"
             else
               echo "❌ Comment not from Claude automation bot: ${COMMENT_USER}"
@@ -294,8 +306,10 @@ jobs:
                 console.log(`🔍 Clean comment preview: ${cleanCommentBody.substring(0, 200)}...`);
 
                 // CRITICAL FIX: Enhanced Claude bot detection for issue_comment trigger
-                const isClaudeBot = (comment.user.login === 'blazecommerce-automation-bot[bot]' ||
-                                   comment.user.login.includes('blazecommerce-automation-bot'));
+                // SECURITY: exact App account only. A substring match let any user
+                // registering a lookalike login (e.g. blazecommerce-automation-bot-1) approve PRs.
+                const isClaudeBot = comment.user.login === 'blazecommerce-automation-bot[bot]' &&
+                                    comment.user.type === 'Bot';
                 const hasFinalVerdict = hasFinalVerdictEnhanced;
 
                 // FIXED: Robust PR detection for issue_comment events
@@ -427,9 +441,10 @@ jobs:
             let validClaudeComment = null;
             
             for (const comment of comments.reverse()) {
-              const isClaudeBot = (comment.user.login === 'blazecommerce-automation-bot[bot]' ||
-                                 comment.user.login.includes('blazecommerce-automation-bot'));
-              
+              // SECURITY: exact App account only (see the get-pr step).
+              const isClaudeBot = comment.user.login === 'blazecommerce-automation-bot[bot]' &&
+                                  comment.user.type === 'Bot';
+
               // SIMPLIFIED: Direct detection of approval status
               const hasApprovalStatus = comment.body.includes('PR_APPROVED_BY_BLAZE_BOT');
 
@@ -602,105 +617,13 @@ jobs:
               core.setOutput('result', 'PENDING');
             }
 
-      # FALLBACK MECHANISM: Emergency approval for edge cases
-      - name: Fallback Approval Check
-        if: always() && steps.validate-trigger.outputs.trigger_valid == 'true' && steps.get-pr.outputs.should_run == 'true' && (steps.evaluate.outputs.result == 'ERROR' || steps.evaluate.outputs.result == '')
-        id: fallback
-        uses: actions/github-script@v7
-        with:
-          github-token: ${{ steps.app_token.outputs.token || secrets.BOT_GITHUB_TOKEN || github.token }}
-          script: |
-            const prNumber = '${{ steps.get-pr.outputs.pr_number }}';
-            console.log('🔄 FALLBACK APPROVAL MECHANISM ACTIVATED');
-            console.log(`📋 PR Number: ${prNumber}`);
-            console.log(`📊 Primary Result: ${{ steps.evaluate.outputs.result }}`);
-            console.log('🎯 Attempting fallback approval detection...');
-
-            try {
-              // Re-check for Claude comments with more lenient criteria
-              const { data: comments } = await github.rest.issues.listComments({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                issue_number: parseInt(prNumber)
-              });
-
-              // Look for any Claude-related comment with APPROVED status
-              const claudeComment = comments.reverse().find(comment => {
-                const isClaudeRelated = comment.user.login.includes('blazecommerce') ||
-                                       comment.user.type === 'Bot';
-                // ENHANCED: Format-agnostic FINAL VERDICT and APPROVED detection
-                const cleanFallbackBody = comment.body.toLowerCase().replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim();
-                const hasApproval = comment.body.includes('PR_APPROVED_BY_BLAZE_BOT');
-                return isClaudeRelated && hasApproval;
-              });
-
-              if (claudeComment) {
-                console.log('✅ Found Claude approval in fallback check');
-                console.log(`📅 Comment date: ${claudeComment.created_at}`);
-                console.log(`👤 Comment user: ${claudeComment.user.login}`);
-
-                // Check for existing approvals
-                const { data: reviews } = await github.rest.pulls.listReviews({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  pull_number: parseInt(prNumber)
-                });
-
-                const existingApproval = reviews.find(review =>
-                  review.state === 'APPROVED' &&
-                  (review.user.login.includes('blazecommerce') || review.user.type === 'Bot')
-                );
-
-                if (!existingApproval) {
-                  console.log('🚀 Creating fallback approval...');
-
-                  const fallbackApprovalBody = '✅ **Fallback Auto-approval by BlazeCommerce Automation Bot**\n\n' +
-                    'This approval was created by the fallback mechanism after the primary approval process encountered issues. ' +
-                    'Claude AI has reviewed this PR and provided approval status.\n\n' +
-                    '**Status:** APPROVED by Claude AI (Fallback)\n' +
-                    '**Automation:** BlazeCommerce Automation Bot (Fallback Mechanism)\n' +
-                    '**Trigger:** Fallback approval after primary process failure\n' +
-                    '**Claude Comment Date:** ' + claudeComment.created_at + '\n' +
-                    '**Fallback Timestamp:** ' + new Date().toISOString() + '\n\n' +
-                    '🔄 **Note:** This approval was created by the enhanced fallback mechanism to ensure reliable automation.';
-
-                  const fallbackResult = await github.rest.pulls.createReview({
-                    owner: context.repo.owner,
-                    repo: context.repo.repo,
-                    pull_number: parseInt(prNumber),
-                    event: 'APPROVE',
-                    body: fallbackApprovalBody
-                  });
-
-                  console.log('✅ Fallback approval created successfully!');
-                  console.log('📊 Review ID: ' + fallbackResult.data.id);
-                  core.setOutput('fallback_result', 'APPROVED');
-                  core.setOutput('fallback_review_id', fallbackResult.data.id);
-                } else {
-                  console.log('✅ Existing approval found, fallback not needed');
-                  core.setOutput('fallback_result', 'EXISTING_APPROVAL');
-                }
-              } else {
-                console.log('❌ No Claude approval found in fallback check');
-                core.setOutput('fallback_result', 'NO_APPROVAL_FOUND');
-              }
-            } catch (error) {
-              console.error('❌ Fallback mechanism error: ' + error.message);
-              core.setOutput('fallback_result', 'ERROR');
-              core.setOutput('fallback_error', error.message);
-            }
-
       - name: Summary
         if: always()
         run: |
           echo "🏁 CLAUDE APPROVAL GATE WORKFLOW COMPLETED"
           echo "📊 Primary Result: ${{ steps.evaluate.outputs.result || 'SKIPPED' }}"
-          echo "🔄 Fallback Result: ${{ steps.fallback.outputs.fallback_result || 'NOT_TRIGGERED' }}"
           echo "🎯 PR Number: ${{ steps.get-pr.outputs.pr_number || 'N/A' }}"
           echo "📅 Timestamp: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
           echo ""
-          echo "🔍 CONDITIONAL LOGIC ENHANCEMENT ACTIVE:"
-          echo "  - Enhanced debugging enabled"
-          echo "  - Relaxed bot user matching implemented"
-          echo "  - Fallback approval mechanism available"
-          echo "  - Improved error handling and logging"
+          echo "🔐 Approval requires a PR_APPROVED_BY_BLAZE_BOT comment from blazecommerce-automation-bot[bot]"
+          echo "   posted after the latest commit. Errors fail closed: no approval, human review needed."
